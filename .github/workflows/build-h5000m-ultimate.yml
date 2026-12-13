@@ -1,0 +1,421 @@
+name: Build H5000M Ultimate Graduation Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      wrt_branch:
+        description: 'ImmortalWrt 分支（默认 master / Linux 6.18）'
+        required: false
+        default: 'master'
+        type: string
+      wrt_ip:
+        description: '路由器默认局域网管理 IP'
+        required: false
+        default: '192.168.10.1'
+        type: string
+      wrt_name:
+        description: '路由器默认主机名'
+        required: false
+        default: 'OWRT'
+        type: string
+      wrt_ssid:
+        description: '出厂默认 Wi-Fi 名称前缀（2.4G 为 <前缀>-2.4G，5G 为 <前缀>-5G；保留配置升级不会覆盖现有无线）'
+        required: false
+        default: 'OWRT'
+        type: string
+      wrt_word:
+        description: '出厂默认 Wi-Fi 密码（8-63位；仅全新刷机首启生效，保留配置升级不覆盖）'
+        required: false
+        default: '12345678'
+        type: string
+      dry_run:
+        description: '仅校验依赖、补丁与 defconfig 断言（约 5 分钟，不执行完整编译）'
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: '编译完成后自动发布到 GitHub Releases'
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  TZ: Asia/Shanghai
+  WRT_REPO: https://github.com/immortalwrt/immortalwrt.git
+  RUST_TARGET: aarch64-unknown-linux-musl
+  ZIG_TARGET: aarch64-linux-musl
+
+jobs:
+  build:
+    name: Hiveton H5000M (MT7987A + MT5700M) Ultimate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+
+    steps:
+      - name: Record Start Time & Build Metadata
+        run: |
+          echo "JOB_START_EPOCH=$(date +%s)" >> "$GITHUB_ENV"
+          echo "BUILD_DATE=$(date +%Y%m%d)" >> "$GITHUB_ENV"
+          echo "BUILD_STAMP=$(date +%Y%m%d-%H%M)" >> "$GITHUB_ENV"
+          echo "WRT_BRANCH=${{ inputs.wrt_branch || 'master' }}" >> "$GITHUB_ENV"
+          echo "WRT_IP=${{ inputs.wrt_ip || '192.168.10.1' }}" >> "$GITHUB_ENV"
+          echo "WRT_NAME=${{ inputs.wrt_name || 'OWRT' }}" >> "$GITHUB_ENV"
+          echo "WRT_SSID=${{ inputs.wrt_ssid || 'OWRT' }}" >> "$GITHUB_ENV"
+          echo "WRT_WORD=${{ inputs.wrt_word || '12345678' }}" >> "$GITHUB_ENV"
+
+      - name: Checkout Build Repository
+        uses: actions/checkout@v7
+
+      - name: Free Runner Disk Space & Prepare Build Mount
+        run: |
+          df -h
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo docker image prune --all --force >/dev/null 2>&1 || true
+          if [ -d /mnt ] && mountpoint -q /mnt 2>/dev/null; then
+            sudo mkdir -p /mnt/build_wrt
+            sudo chown "$USER:$USER" /mnt/build_wrt
+            ln -s /mnt/build_wrt "$GITHUB_WORKSPACE/wrt"
+            echo "==> Linked $GITHUB_WORKSPACE/wrt -> /mnt/build_wrt"
+          fi
+          df -h
+
+      - name: Install Build Dependencies (Host Clang/LLVM + Pahole BTF)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            dos2unix dwarves ecj fastjar file flex gawk gcc-multilib gettext git \
+            gperf haveged help2man intltool jq lib32gcc-s1 libc6-dev-i386 \
+            libdw-dev libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool lld llvm lrzsz msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
+            python3-pyelftools python3-setuptools python3-venv qemu-utils \
+            re2c rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            unzip upx-ucl vim wget xmlto xxd zlib1g-dev zstd
+          echo "==> Verifying Host LLVM/Clang & Pahole (for daed eBPF + Kernel BTF)"
+          clang --version
+          llc --version | head -n 2
+          opt --version | head -n 2
+          llvm-strip --version | head -n 2
+          pahole --version
+
+      - name: Clone ImmortalWrt Source
+        run: |
+          if [ -L ./wrt ]; then
+            WRT_REAL_DIR="$(readlink -f ./wrt)"
+            git clone --depth=1 --single-branch --branch "$WRT_BRANCH" "$WRT_REPO" "$WRT_REAL_DIR"
+          else
+            git clone --depth=1 --single-branch --branch "$WRT_BRANCH" "$WRT_REPO" ./wrt
+            WRT_REAL_DIR="$GITHUB_WORKSPACE/wrt"
+          fi
+          echo "WRT_REAL_DIR=$WRT_REAL_DIR" >> "$GITHUB_ENV"
+          cd ./wrt
+          echo "WRT_HASH=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+          echo "ImmortalWrt HEAD: $(git log -1 --oneline)"
+          # Remove slow cross-Pacific mirrors for GitHub Actions US runner only
+          if [ -f ./scripts/projectsmirrors.json ]; then
+            sed -i '/\.cn\//d; /tencent/d; /aliyun/d' ./scripts/projectsmirrors.json
+          fi
+
+      - name: Update & Install Feeds
+        run: |
+          cd ./wrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Prepare Custom Packages & ROM Scripts (Stage 1)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          chmod +x ./scripts/01_prepare_packages.sh ./scripts/02_apply_patches_and_config.sh
+          ./scripts/01_prepare_packages.sh "$GITHUB_WORKSPACE/wrt" "$GITHUB_WORKSPACE"
+
+      - name: Apply DTS Patch, Bake ROM files/ & Assert Defconfig (Stage 2)
+        run: |
+          export BUILD_TAG="H5000M-Ultimate-${BUILD_DATE}"
+          ./scripts/02_apply_patches_and_config.sh "$GITHUB_WORKSPACE/wrt" "$GITHUB_WORKSPACE"
+
+      - name: Compute Cache Key Hash
+        if: ${{ !inputs.dry_run }}
+        run: |
+          LOCK_HASH="$(sha256sum \
+            configs/h5000m_ultimate.config \
+            wrt/package/luci-app-mt5700/src/rust/Cargo.lock \
+            wrt/package/luci-app-h5000m-fancontrol/src/Cargo.lock \
+            | sha256sum | cut -c1-16)"
+          echo "LOCK_HASH=$LOCK_HASH" >> "$GITHUB_ENV"
+
+      - name: Restore Rust, Host Tool & ccache Caches
+        if: ${{ !inputs.dry_run }}
+        id: build-cache
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            /tmp/h5fan-target
+            /tmp/mt5700-target
+            ${{ env.WRT_REAL_DIR }}/.ccache
+            ${{ env.WRT_REAL_DIR }}/staging_dir/host*
+            ${{ env.WRT_REAL_DIR }}/staging_dir/tool*
+          key: h5000m-ultimate-${{ runner.os }}-${{ env.WRT_BRANCH }}-${{ env.LOCK_HASH }}
+          restore-keys: |
+            h5000m-ultimate-${{ runner.os }}-${{ env.WRT_BRANCH }}-
+
+      - name: Refresh Restored Staging Timestamps
+        if: ${{ !inputs.dry_run }}
+        run: |
+          if [ -d ./wrt/staging_dir ]; then
+            find ./wrt/staging_dir -type d -name 'stamp' -not -path '*target*' | while read -r dir; do
+              find "$dir" -type f -exec touch {} +
+            done
+          fi
+
+      - name: Prepare Rust Toolchain & Zig Cross-Linker
+        if: ${{ !inputs.dry_run }}
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+            export PATH="$HOME/.cargo/bin:$PATH"
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          fi
+          rustup toolchain install stable --profile minimal --target "$RUST_TARGET" --no-self-update
+          rustup default stable
+          {
+            echo "RUSTUP_TOOLCHAIN=stable"
+            echo "CARGO_REGISTRIES_CRATES_IO_PROTOCOL=sparse"
+            echo "CARGO_NET_RETRY=5"
+            echo "CARGO_HTTP_TIMEOUT=60"
+            echo "CARGO_INCREMENTAL=0"
+          } >> "$GITHUB_ENV"
+
+          python3 -m venv /tmp/zig-venv
+          /tmp/zig-venv/bin/pip install --quiet --timeout 60 --retries 3 "ziglang==0.13.0"
+          ZIG="$(/tmp/zig-venv/bin/python -c 'import os, ziglang; print(os.path.join(os.path.dirname(ziglang.__file__), "zig"))')"
+          chmod +x "$ZIG"
+          "$ZIG" version
+          echo "ZIG=$ZIG" >> "$GITHUB_ENV"
+
+          mkdir -p /tmp/zig-wrap
+          cat > /tmp/zig-wrap/zig-cc <<'WRAP'
+          #!/usr/bin/env bash
+          args=()
+          for a in "$@"; do
+            case "$a" in
+              --target=*|*--fix-cortex-a53*) ;;
+              *) args+=("$a") ;;
+            esac
+          done
+          exec "$ZIG" cc -target "$ZIG_TARGET" "${args[@]}"
+          WRAP
+          cat > /tmp/zig-wrap/zig-ar <<'WRAP'
+          #!/usr/bin/env bash
+          args=()
+          for a in "$@"; do
+            case "$a" in
+              --target=*) ;;
+              *) args+=("$a") ;;
+            esac
+          done
+          exec "$ZIG" ar "${args[@]}"
+          WRAP
+          chmod +x /tmp/zig-wrap/zig-cc /tmp/zig-wrap/zig-ar
+
+      - name: Cross-Compile Rust Backends (h5000m-fancontrol v3.x & mt5700d)
+        if: ${{ !inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          cd "$GITHUB_WORKSPACE/wrt/package/luci-app-h5000m-fancontrol/src"
+
+          echo "==> Running h5000m-fancontrol upstream unit & safety regression tests"
+          timeout --kill-after=30 600 cargo test --locked --release
+
+          echo "==> Cross-compiling h5000m-fancontrol ($RUST_TARGET)"
+          CARGO_TARGET_DIR=/tmp/h5fan-target timeout --kill-after=60 900 \
+            cargo build --release --locked --target "$RUST_TARGET"
+          FAN_BIN="/tmp/h5fan-target/$RUST_TARGET/release/h5000m-fancontrol"
+          file "$FAN_BIN"
+          file "$FAN_BIN" | grep -q 'ARM aarch64'
+          file "$FAN_BIN" | grep -q 'statically linked'
+          readelf -d "$FAN_BIN" | grep -q 'no dynamic section'
+          mkdir -p prebuilt
+          cp -f "$FAN_BIN" prebuilt/h5000m-fancontrol
+          chmod 0755 prebuilt/h5000m-fancontrol
+
+          echo "==> Cross-compiling mt5700d ($RUST_TARGET)"
+          cd "$GITHUB_WORKSPACE/wrt/package/luci-app-mt5700/src/rust"
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=/tmp/zig-wrap/zig-cc
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_AR=/tmp/zig-wrap/zig-ar
+          export CC_aarch64_unknown_linux_musl=/tmp/zig-wrap/zig-cc
+          export AR_aarch64_unknown_linux_musl=/tmp/zig-wrap/zig-ar
+          export RUSTFLAGS="-C link-self-contained=no"
+          CARGO_TARGET_DIR=/tmp/mt5700-target timeout --kill-after=60 1500 \
+            cargo build --release --locked --target "$RUST_TARGET"
+          MT_BIN="/tmp/mt5700-target/$RUST_TARGET/release/mt5700d"
+          file "$MT_BIN"
+          file "$MT_BIN" | grep -q 'ARM aarch64'
+          file "$MT_BIN" | grep -q 'statically linked'
+          readelf -d "$MT_BIN" | grep -q 'no dynamic section'
+          mkdir -p ../prebuilt
+          cp -f "$MT_BIN" ../prebuilt/mt5700d
+          chmod 0755 ../prebuilt/mt5700d
+          ls -lh "$GITHUB_WORKSPACE/wrt/package/luci-app-h5000m-fancontrol/src/prebuilt/h5000m-fancontrol" \
+                 "$GITHUB_WORKSPACE/wrt/package/luci-app-mt5700/src/prebuilt/mt5700d"
+
+      - name: Download Source Tarballs
+        if: ${{ !inputs.dry_run }}
+        run: |
+          cd ./wrt
+          if ! timeout --kill-after=60 900 make download -j"$(nproc)"; then
+            echo "==> Parallel download had mirror slowdowns; retrying with -j1 V=s"
+            timeout --kill-after=60 1500 make download -j1 V=s
+          fi
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Compile Firmware (Adaptive Chunked Build)
+        if: ${{ !inputs.dry_run }}
+        run: |
+          cd ./wrt
+          JOB_CAP=20400     # 340 min cap (20 min reserve for packaging/release)
+          MAX_BUDGET=18000  # 300 min compile budget
+          elapsed=$(( $(date +%s) - JOB_START_EPOCH ))
+          budget=$(( JOB_CAP - elapsed ))
+          if [ "$budget" -gt "$MAX_BUDGET" ]; then budget="$MAX_BUDGET"; fi
+          if [ "$budget" -lt 3600 ]; then
+            echo "::error::Insufficient remaining time budget ($((budget / 60)) min)"
+            exit 1
+          fi
+          echo "==> Compile budget: $((budget / 60)) min (cores: $(nproc))"
+          DEADLINE=$(( $(date +%s) + budget ))
+          CHUNK=2700
+          attempt=0
+          fast_fail=0
+
+          while :; do
+            attempt=$((attempt + 1))
+            remain=$(( DEADLINE - $(date +%s) ))
+            if [ "$remain" -le 120 ]; then
+              echo "::error::Exhausted compile budget after ${attempt} attempts"
+              exit 1
+            fi
+            slice="$CHUNK"
+            [ "$remain" -lt "$slice" ] && slice="$remain"
+            echo "==> Compile slice #${attempt}: ${slice}s (remaining $((remain / 60))m) with -j$(nproc)"
+            if timeout --kill-after=60 "$slice" make -j"$(nproc)"; then
+              echo "==> Firmware compilation SUCCEEDED on slice #${attempt}!"
+              break
+            else
+              rc=$?
+              if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
+                fast_fail=0
+                echo "==> Slice #${attempt} timed out (rc=${rc}); resuming from make checkpoints"
+              else
+                fast_fail=$((fast_fail + 1))
+                echo "==> Slice #${attempt} returned rc=${rc} (error #${fast_fail})"
+                if [ "$fast_fail" -ge 2 ]; then
+                  echo "==> Re-running failing target with -j1 V=s for full error trace"
+                  make -j1 V=s || true
+                  exit 1
+                fi
+              fi
+            fi
+          done
+
+      - name: Package & Verify Firmware Artifacts
+        if: ${{ !inputs.dry_run }}
+        run: |
+          OUT_DIR="$GITHUB_WORKSPACE/release-output"
+          rm -rf "$OUT_DIR"
+          mkdir -p "$OUT_DIR"
+          cd ./wrt
+
+          SYSUPGRADE="$(find ./bin/targets/mediatek/filogic -type f -name '*hiveton_h5000m*sysupgrade.bin' | head -1)"
+          if [ -z "$SYSUPGRADE" ] || [ ! -s "$SYSUPGRADE" ]; then
+            echo "::error::hiveton_h5000m sysupgrade.bin not found!"
+            find ./bin/targets -maxdepth 4 -type f || true
+            exit 1
+          fi
+
+          # Verify sysupgrade-tar integrity and ensure kernel fits safely inside H5000M mmcblk0p4 (30 MiB)
+          tar -tvf "$SYSUPGRADE"
+          KERNEL_BYTES="$(tar -tvf "$SYSUPGRADE" | awk '$6 ~ /\/kernel$/ { print $3; exit }')"
+          if [ -z "$KERNEL_BYTES" ] || [ "$KERNEL_BYTES" -le 0 ]; then
+            echo "::error::Failed to verify kernel entry inside $SYSUPGRADE"
+            exit 1
+          fi
+          MAX_KERNEL_BYTES=$((28 * 1024 * 1024))
+          echo "==> Packed kernel size: ${KERNEL_BYTES} bytes (limit: ${MAX_KERNEL_BYTES} bytes for 30 MiB mmcblk0p4)"
+          if [ "$KERNEL_BYTES" -gt "$MAX_KERNEL_BYTES" ]; then
+            echo "::error::Packed kernel (${KERNEL_BYTES} B) exceeds 28 MiB safety threshold for H5000M 30 MiB kernel partition!"
+            exit 1
+          fi
+
+          OUT_NAME="H5000M-Ultimate-${BUILD_DATE}-sysupgrade.bin"
+          cp -f "$SYSUPGRADE" "$OUT_DIR/$OUT_NAME"
+          cp -f ./.config "$OUT_DIR/H5000M-Ultimate-${BUILD_DATE}.config"
+
+          MANIFEST="$(find ./bin/targets/mediatek/filogic -type f -name '*.manifest' | head -1 || true)"
+          if [ -n "$MANIFEST" ]; then
+            cp -f "$MANIFEST" "$OUT_DIR/H5000M-Ultimate-${BUILD_DATE}.manifest"
+            echo "WRT_KVER=$(grep -oP '^kernel - \K[\d\.]+' "$MANIFEST" | head -1)" >> "$GITHUB_ENV"
+          fi
+
+          ( cd "$OUT_DIR" && sha256sum * > "SHA256SUMS.txt" )
+          ls -lh "$OUT_DIR/"
+          cat "$OUT_DIR/SHA256SUMS.txt"
+
+          {
+            echo "SHA256_BLOCK<<EOF_SHA"
+            cat "$OUT_DIR/SHA256SUMS.txt"
+            echo "EOF_SHA"
+          } >> "$GITHUB_ENV"
+
+      - name: Upload Build Artifacts
+        if: ${{ !inputs.dry_run }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: H5000M-Ultimate-${{ env.BUILD_STAMP }}
+          path: release-output/*
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: ${{ !inputs.dry_run && inputs.create_release }}
+        uses: softprops/action-gh-release@v3
+        with:
+          tag_name: H5000M-Ultimate-${{ env.BUILD_STAMP }}
+          name: H5000M Ultimate Graduation Firmware (${{ env.BUILD_DATE }})
+          files: |
+            release-output/*-sysupgrade.bin
+            release-output/SHA256SUMS.txt
+            release-output/*.manifest
+          body: |
+            ## Hiveton H5000M 2026 毕业养老包（ImmortalWrt ${{ env.WRT_BRANCH }}）
+
+            - **机型**：Hiveton H5000M (`MT7987A` + `MT7992E` + `MT5700M-CN`)
+            - **内核版本**：Linux `${{ env.WRT_KVER }}`（开启 BTF + eBPF + XDP + BBR + CAKE + DualPI2 L4S）
+            - **源码提交**：`immortalwrt/immortalwrt@${{ env.WRT_HASH }}`
+            - **核心组件**：
+              - `daed` `${{ env.DAED_VER }}`（内核态 eBPF 透明分流，国内网游零延迟损耗）
+              - `dnsmasq-full` + `adblock-lean`（零常驻进程全家去广告）
+              - `QoSmate` + `cake-autorate`（预配纯中国大陆探测节点，动态防 Bufferbloat）
+              - `Bandix` `${{ env.BANDIX_VER }}`（Rust + eBPF 实时终端流量监控）
+              - `luci-app-mt5700` `${{ env.MT5700_VER }}`（Rust `mt5700d` 5G 模组管理）
+              - `luci-app-h5000m-fancontrol` `${{ env.FANCONTROL_VER }}`（Rust v3.x + DTS 补丁彻底根治 50% 锁死）
+              - `luci-app-h5000m-netmode`（网络优先级切换）
+              - `Lucky` `${{ env.LUCKY_VER }}` + `etherwake` + `samba4-admin`（电脑零软件远程开机 WoL + `net rpc shutdown` 远程关机，原生对接巴法云/米家/小爱/快捷指令）
+              - 完整保留：`samba4` / `wsdd2` / `usbmuxd` / `avahi` / `ttyd` / `dropbear`
+              - 内置固化：四核 IRQ 绑核 + RPS/RFS + `cdc_ncm` 低延迟队列 + 2.4GHz 智能家电抗干扰 + 5GHz HE160
+
+            ### SHA256 校验值
+            ```text
+            ${{ env.SHA256_BLOCK }}
+            ```

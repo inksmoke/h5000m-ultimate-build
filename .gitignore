@@ -1,0 +1,10 @@
+# H5000M Ultimate Graduation Build Repository
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
+wrt/
+build_dir/
+dl/
+bin/
+release-output/

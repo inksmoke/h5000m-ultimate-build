@@ -1,0 +1,51 @@
+#!/bin/sh /etc/rc.common
+# Hiveton H5000M 4-Core IRQ Affinity & USB 3.0 CDC_NCM Low-Latency Queue Tuning
+# Dynamically resolves IRQ numbers from /proc/interrupts (safe across kernel updates).
+
+START=26
+
+pin_irq_by_pattern() {
+	local pattern="$1"
+	local mask="$2"
+	local irq
+
+	for irq in $(awk -v pat="$pattern" '$0 ~ pat { gsub(/:/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null); do
+		if [ -w "/proc/irq/$irq/smp_affinity" ]; then
+			echo "$mask" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+		fi
+	done
+}
+
+tune_eth2() {
+	if [ -d /sys/class/net/eth2 ]; then
+		ip link set dev eth2 txqueuelen 128 2>/dev/null || true
+		if [ -w /sys/class/net/eth2/cdc_ncm/tx_timer_usecs ]; then
+			echo 100 > /sys/class/net/eth2/cdc_ncm/tx_timer_usecs 2>/dev/null || true
+		fi
+	fi
+}
+
+start() {
+	# Pin USB 3.0 5G modem (xhci-hcd:usb1) to CPU1 (mask 2), off CPU0 (Wi-Fi mt7996e)
+	pin_irq_by_pattern 'xhci-hcd:usb1' '2'
+
+	# Pin MediaTek 15100000.ethernet RX/TX IRQs across CPU2 (mask 4) and CPU3 (mask 8)
+	local idx=0
+	local irq
+	for irq in $(awk '/15100000\.ethernet/ { gsub(/:/, "", $1); if ($1 ~ /^[0-9]+$/) print $1 }' /proc/interrupts 2>/dev/null); do
+		if [ -w "/proc/irq/$irq/smp_affinity" ]; then
+			if [ "$idx" -eq 0 ]; then
+				echo "4" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+			else
+				echo "8" > "/proc/irq/$irq/smp_affinity" 2>/dev/null || true
+			fi
+		fi
+		idx=$((idx + 1))
+	done
+
+	tune_eth2
+}
+
+reload() {
+	start
+}

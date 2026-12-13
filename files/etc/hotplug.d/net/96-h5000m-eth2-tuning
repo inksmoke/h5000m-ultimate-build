@@ -1,0 +1,20 @@
+#!/bin/sh
+# Re-apply H5000M USB 3.0 5G modem queue/IRQ tuning and Wi-Fi RPS after hotplug/reload.
+
+[ "$ACTION" = "add" ] || [ "$ACTION" = "move" ] || [ "$ACTION" = "register" ] || exit 0
+
+case "$INTERFACE" in
+	eth2)
+		ip link set dev eth2 txqueuelen 128 2>/dev/null || true
+		if [ -w /sys/class/net/eth2/cdc_ncm/tx_timer_usecs ]; then
+			echo 100 > /sys/class/net/eth2/cdc_ncm/tx_timer_usecs 2>/dev/null || true
+		fi
+		[ -x /etc/init.d/h5000m-irq-affinity ] && /etc/init.d/h5000m-irq-affinity start >/dev/null 2>&1 || true
+		[ -x /etc/init.d/packet_steering ] && /etc/init.d/packet_steering reload >/dev/null 2>&1 || true
+		;;
+	phy*)
+		[ -x /etc/init.d/packet_steering ] && /etc/init.d/packet_steering reload >/dev/null 2>&1 || true
+		;;
+esac
+
+exit 0

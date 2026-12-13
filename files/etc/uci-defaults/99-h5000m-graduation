@@ -1,0 +1,179 @@
+#!/bin/sh
+# ==============================================================================
+# Hiveton H5000M 2026 Graduation Firmware First-Boot Defaults (Idempotent)
+# ==============================================================================
+# Runs once on fresh flash (or when marker is absent). Preserves user edits on
+# subsequent boots and preserves existing custom Wi-Fi SSID/keys on sysupgrade.
+
+MARKER='/etc/h5000m-graduation-seeded'
+[ -f "$MARKER" ] && exit 0
+
+WRT_IP='__WRT_IP__'
+WRT_NAME='__WRT_NAME__'
+WRT_SSID='__WRT_SSID__'
+WRT_WORD='__WRT_WORD__'
+
+# Fallbacks if script is tested standalone without build-time substitution
+case "$WRT_IP" in __*__|"") WRT_IP='192.168.10.1' ;; esac
+case "$WRT_NAME" in __*__|"") WRT_NAME='OWRT' ;; esac
+case "$WRT_SSID" in __*__|"") WRT_SSID='OWRT' ;; esac
+case "$WRT_WORD" in __*__|"") WRT_WORD='12345678' ;; esac
+
+command -v uci >/dev/null 2>&1 || exit 0
+
+# ------------------------------------------------------------------------------
+# 1. System: Timezone, Hostname & China Mainland NTP (No cn.ntp.org.cn rebind!)
+# ------------------------------------------------------------------------------
+if uci -q get system.@system[0] >/dev/null 2>&1; then
+	uci -q set system.@system[0].hostname="$WRT_NAME"
+	uci -q set system.@system[0].zonename='Asia/Shanghai'
+	uci -q set system.@system[0].timezone='CST-8'
+fi
+
+if uci -q get system.ntp >/dev/null 2>&1; then
+	uci -q set system.ntp.enabled='1'
+	uci -q delete system.ntp.server
+	uci -q add_list system.ntp.server='ntp.tencent.com'
+	uci -q add_list system.ntp.server='ntp.aliyun.com'
+	uci -q add_list system.ntp.server='ntp.ntsc.ac.cn'
+fi
+uci -q commit system
+
+# ------------------------------------------------------------------------------
+# 2. Network: Default LAN IP (fresh flash only) & Full 4-Core RPS/RFS Steering
+# ------------------------------------------------------------------------------
+CUR_LAN_IP="$(uci -q get network.lan.ipaddr || true)"
+if [ -z "$CUR_LAN_IP" ] || [ "$CUR_LAN_IP" = "192.168.1.1" ]; then
+	uci -q set network.lan.ipaddr="$WRT_IP"
+fi
+
+if uci -q get network.@globals[0] >/dev/null 2>&1; then
+	uci -q set network.@globals[0].packet_steering='2'
+	uci -q set network.@globals[0].steering_flows='256'
+fi
+uci -q commit network
+
+# ------------------------------------------------------------------------------
+# 3. DNS (dnsmasq-full): China Mainland resolvfile (100% daed no-resolv safe)
+# ------------------------------------------------------------------------------
+if uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
+	if [ -f /etc/dnsmasq.resolv.conf ]; then
+		uci -q set dhcp.@dnsmasq[0].resolvfile='/etc/dnsmasq.resolv.conf'
+	fi
+	uci -q set dhcp.@dnsmasq[0].min_cache_ttl='120'
+	uci -q set dhcp.@dnsmasq[0].nonegcache='0'
+	uci -q set dhcp.@dnsmasq[0].cachesize='8192'
+	uci -q commit dhcp
+fi
+
+# ------------------------------------------------------------------------------
+# 4. Firewall: Preserve MTK PPE Hardware Offloading + FullCone; Disable IPSec WAN
+# ------------------------------------------------------------------------------
+if uci -q get firewall.@defaults[0] >/dev/null 2>&1; then
+	uci -q set firewall.@defaults[0].flow_offloading='1'
+	uci -q set firewall.@defaults[0].flow_offloading_hw='1'
+	uci -q set firewall.@defaults[0].fullcone='1'
+fi
+
+for rule in $(uci -q show firewall 2>/dev/null | sed -n "s/^firewall\.\([^.=]*\)=rule$/\1/p"); do
+	rname="$(uci -q get "firewall.${rule}.name" || true)"
+	case "$rname" in
+		Allow-IPSec-ESP|Allow-ISAKMP)
+			uci -q set "firewall.${rule}.enabled=0"
+			;;
+	esac
+done
+uci -q commit firewall
+
+# ------------------------------------------------------------------------------
+# 5. Wi-Fi: 2.4GHz IoT-Safe (CH1/HE20/WPA2-AES/no-kick) + 5GHz High-Speed (CH52/HE160)
+#    Only seeds SSID/password on fresh flash; preserves user's custom Wi-Fi on sysupgrade.
+# ------------------------------------------------------------------------------
+if uci -q show wireless >/dev/null 2>&1; then
+	for dev in $(uci -q show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)=wifi-device$/\1/p"); do
+		band="$(uci -q get "wireless.${dev}.band" || true)"
+		uci -q set "wireless.${dev}.country=CN"
+		uci -q set "wireless.${dev}.disabled=0"
+		case "$band" in
+			2g)
+				uci -q set "wireless.${dev}.channel=1"
+				uci -q set "wireless.${dev}.htmode=HE20"
+				;;
+			5g)
+				uci -q set "wireless.${dev}.channel=52"
+				uci -q set "wireless.${dev}.htmode=HE160"
+				;;
+		esac
+	done
+
+	for iface in $(uci -q show wireless 2>/dev/null | sed -n "s/^wireless\.\([^.=]*\)=wifi-iface$/\1/p"); do
+		[ "$(uci -q get "wireless.${iface}.mode" || true)" = "ap" ] || continue
+		parent_dev="$(uci -q get "wireless.${iface}.device" || true)"
+		parent_band="$(uci -q get "wireless.${parent_dev}.band" || true)"
+		cur_ssid="$(uci -q get "wireless.${iface}.ssid" || true)"
+		cur_enc="$(uci -q get "wireless.${iface}.encryption" || true)"
+
+		is_factory=0
+		case "$cur_ssid" in
+			""|ImmortalWrt*|OpenWrt*) is_factory=1 ;;
+		esac
+		[ "$cur_enc" = "none" ] && is_factory=1
+
+		if [ "$parent_band" = "2g" ]; then
+			# Smart home / IoT compatibility baseline
+			uci -q set "wireless.${iface}.disassoc_low_ack=0"
+			uci -q set "wireless.${iface}.ieee80211w=0"
+			if [ "$is_factory" -eq 1 ]; then
+				uci -q set "wireless.${iface}.ssid=${WRT_SSID}-2.4G"
+				uci -q set "wireless.${iface}.encryption=psk2+ccmp"
+				uci -q set "wireless.${iface}.key=${WRT_WORD}"
+				uci -q set "wireless.${iface}.disabled=0"
+			fi
+		elif [ "$parent_band" = "5g" ]; then
+			if [ "$is_factory" -eq 1 ]; then
+				uci -q set "wireless.${iface}.ssid=${WRT_SSID}-5G"
+				uci -q set "wireless.${iface}.encryption=sae-mixed"
+				uci -q set "wireless.${iface}.key=${WRT_WORD}"
+				uci -q set "wireless.${iface}.disabled=0"
+			fi
+		fi
+	done
+	uci -q commit wireless
+fi
+
+# ------------------------------------------------------------------------------
+# 6. Fancontrol (Rust v3.x): Pre-Seed Quiet Custom Curve (Paired with DTS Patch)
+# ------------------------------------------------------------------------------
+if uci -q get h5000m_fancontrol.settings >/dev/null 2>&1; then
+	uci -q set h5000m_fancontrol.settings.enabled='1'
+	uci -q set h5000m_fancontrol.settings.mode='auto'
+	uci -q set h5000m_fancontrol.settings.curve='custom'
+	uci -q set h5000m_fancontrol.settings.temp_source='max'
+	uci -q set h5000m_fancontrol.settings.interval='5'
+	uci -q set h5000m_fancontrol.settings.hysteresis='2'
+	uci -q set h5000m_fancontrol.settings.down_delay='30'
+	uci -q set h5000m_fancontrol.settings.start_pwm='192'
+	uci -q set h5000m_fancontrol.settings.start_boost_ms='700'
+	uci -q set h5000m_fancontrol.settings.curve_custom='20:25,35:25,40:25,45:25,50:25,55:30,60:35,65:42,70:50,75:60,80:73,85:88,90:100,95:100'
+	uci -q commit h5000m_fancontrol
+fi
+
+# ------------------------------------------------------------------------------
+# 7. Default LuCI Theme (Vantage) & Service Enable/Disable Safety Matrix
+# ------------------------------------------------------------------------------
+if [ -d /www/luci-static/vantage ] && uci -q show luci >/dev/null 2>&1; then
+	uci -q set luci.themes.Vantage='/luci-static/vantage'
+	uci -q set luci.main.mediaurlbase='/luci-static/vantage'
+	uci -q commit luci
+fi
+
+# Enable verified zero-drop 4-core IRQ & eth2 tuning service
+[ -x /etc/init.d/h5000m-irq-affinity ] && /etc/init.d/h5000m-irq-affinity enable >/dev/null 2>&1 || true
+
+# Keep optional active QoS / adblock daemons disabled until user verifies 5G link post-flash
+for svc in qosmate qosmate-autorate cake-autorate adblock-lean; do
+	[ -x "/etc/init.d/$svc" ] && "/etc/init.d/$svc" disable >/dev/null 2>&1 || true
+done
+
+date -u '+%Y-%m-%dT%H:%M:%SZ' > "$MARKER"
+exit 0
