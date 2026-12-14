@@ -73,17 +73,43 @@ jobs:
       - name: Checkout Build Repository
         uses: actions/checkout@v7
 
-      - name: Free Runner Disk Space & Prepare Build Mount
+      - name: Free Runner Disk Space & Select Largest Partition
         run: |
+          echo "=== Disk usage BEFORE cleanup ==="
           df -h
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          sudo rm -rf \
+            /usr/share/dotnet \
+            /usr/local/lib/android \
+            /opt/ghc \
+            /opt/hostedtoolcache \
+            /usr/local/share/boost \
+            /usr/local/share/powershell \
+            /usr/share/swift \
+            /usr/local/graalvm \
+            /usr/local/.ghcup \
+            /usr/local/julia* \
+            /usr/share/miniconda \
+            /opt/az \
+            /usr/local/share/chromium \
+            /usr/local/lib/node_modules
           sudo docker image prune --all --force >/dev/null 2>&1 || true
+          sudo apt-get clean
+
+          ROOT_AVAIL="$(df -PB1 --output=avail "$GITHUB_WORKSPACE" | tail -1 | tr -d '[:space:]')"
+          MNT_AVAIL=0
           if [ -d /mnt ] && mountpoint -q /mnt 2>/dev/null; then
+            MNT_AVAIL="$(df -PB1 --output=avail /mnt | tail -1 | tr -d '[:space:]')"
+          fi
+          echo "Available bytes: workspace(/)=$ROOT_AVAIL, /mnt=$MNT_AVAIL"
+          if [ "$MNT_AVAIL" -gt "$ROOT_AVAIL" ]; then
             sudo mkdir -p /mnt/build_wrt
             sudo chown "$USER:$USER" /mnt/build_wrt
             ln -s /mnt/build_wrt "$GITHUB_WORKSPACE/wrt"
-            echo "==> Linked $GITHUB_WORKSPACE/wrt -> /mnt/build_wrt"
+            echo "==> /mnt has more space; linked $GITHUB_WORKSPACE/wrt -> /mnt/build_wrt"
+          else
+            echo "==> Workspace partition (/) has more space ($((ROOT_AVAIL / 1073741824)) GiB); building directly in $GITHUB_WORKSPACE/wrt"
           fi
+          echo "=== Disk usage AFTER cleanup ==="
           df -h
 
       - name: Install Build Dependencies (Host Clang/LLVM + Pahole BTF)
@@ -162,8 +188,6 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-            /tmp/h5fan-target
-            /tmp/mt5700-target
             ${{ env.WRT_REAL_DIR }}/.ccache
             ${{ env.WRT_REAL_DIR }}/staging_dir/host*
             ${{ env.WRT_REAL_DIR }}/staging_dir/tool*
@@ -270,6 +294,9 @@ jobs:
           chmod 0755 ../prebuilt/mt5700d
           ls -lh "$GITHUB_WORKSPACE/wrt/package/luci-app-h5000m-fancontrol/src/prebuilt/h5000m-fancontrol" \
                  "$GITHUB_WORKSPACE/wrt/package/luci-app-mt5700/src/prebuilt/mt5700d"
+          # Reclaim ~3 GiB temporary Rust/Zig build artifacts before OpenWrt compilation
+          rm -rf /tmp/h5fan-target /tmp/mt5700-target /tmp/zig-venv /tmp/zig-wrap
+          df -h
 
       - name: Download Source Tarballs
         if: ${{ !inputs.dry_run }}
@@ -283,6 +310,8 @@ jobs:
 
       - name: Compile Firmware (Adaptive Chunked Build)
         if: ${{ !inputs.dry_run }}
+        env:
+          CCACHE_MAXSIZE: 2G
         run: |
           cd ./wrt
           JOB_CAP=20400     # 340 min cap (20 min reserve for packaging/release)
@@ -309,6 +338,7 @@ jobs:
             fi
             slice="$CHUNK"
             [ "$remain" -lt "$slice" ] && slice="$remain"
+            df -h
             echo "==> Compile slice #${attempt}: ${slice}s (remaining $((remain / 60))m) with -j$(nproc)"
             if timeout --kill-after=60 "$slice" make -j"$(nproc)"; then
               echo "==> Firmware compilation SUCCEEDED on slice #${attempt}!"

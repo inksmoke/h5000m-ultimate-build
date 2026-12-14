@@ -159,6 +159,7 @@ assert_not_yes() {
 
 # Target & Kernel BTF/eBPF
 assert_yes CONFIG_TARGET_mediatek_filogic_DEVICE_hiveton_h5000m
+assert_yes CONFIG_AUTOREMOVE
 assert_yes CONFIG_BPF_TOOLCHAIN_HOST
 assert_yes CONFIG_USE_LLVM_HOST
 assert_yes CONFIG_KERNEL_DEBUG_INFO_BTF
